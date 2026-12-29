@@ -49,7 +49,7 @@ Code Action:
 - convert local variable to field 
 - organize imports 
 - introduce parameter 
-- move global function/class/variable to another module 
+- move function/class to another module 
 - generate variable/function/class from undefined variable 
 
 Refer to [Rope documentation](https://github.com/python-rope/rope/blob/master/docs/overview.rst)
@@ -122,10 +122,14 @@ attribute, make that variable/attribute a parameter.
 
 ### Move
 
-When CodeAction is triggered and the cursor is on the name of a global
-function, class or variable in the module that defines it, move it to another
-module and update the imports that refer to it. There is one action for each
-other Python module that is open in the editor.
+When CodeAction is triggered and the cursor is on the name of a top level
+function or class in the module that defines it, move it to another module and
+update the imports that refer to it. There is one action for each other Python
+module that is open in the editor.
+
+The move is refused when the result would not behave the same, for example when
+the definition uses other names from its module, or when an import could not be
+updated.
 
 Clients that can ask for a destination can call the
 `pylsp_rope.refactor.move` command themselves, with `document_uri`, `position`

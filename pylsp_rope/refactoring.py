@@ -12,10 +12,9 @@ from rope.refactor import (
     importutils,
     introduce_parameter,
     move,
-    occurrences,
 )
 
-from pylsp_rope import typing, commands
+from pylsp_rope import typing, commands, move_checks
 from pylsp_rope.project import (
     WorkspaceEditFormat,
     get_project,
@@ -380,8 +379,8 @@ class CommandIntroduceParameter(Command):
 
 class CommandRefactorMove(Command):
     """
-    Move the global function, class or variable under the cursor to another
-    module, and update the imports that refer to it
+    Move the global function or class under the cursor to another module, and
+    update the imports that refer to it
     """
 
     name = commands.COMMAND_REFACTOR_MOVE
@@ -392,22 +391,35 @@ class CommandRefactorMove(Command):
     destination_uri: DocumentUri
 
     def validate(self, info):
-        self._create_move(self.project, info.current_document, info.resource)
+        self._create_move(info.current_document)
+
+    @property
+    def project(self):
+        # Not the cached project: it doesn't see files created since it was
+        # first used, such as a new module to move into
+        if not hasattr(self, "_project"):
+            self._project = new_project(self.workspace)
+        return self._project
 
     def get_changes(self):
-        # A new project, so that files created since the last request are seen
-        project = new_project(self.workspace)
-        current_document, resource = get_resource(
-            self.workspace, self.document_uri, project=project
+        current_document = self.workspace.get_document(self.document_uri)
+        refactoring, destination = self._create_move(current_document)
+        changeset = refactoring.get_changes(destination)
+        move_checks.check_changes(
+            self.project,
+            refactoring.source,
+            destination,
+            refactoring.old_name,
+            changeset,
         )
-        refactoring, destination = self._create_move(
-            project, current_document, resource
-        )
-        return refactoring.get_changes(destination)
+        return changeset
 
-    def _create_move(self, project, current_document, resource):
+    def _create_move(self, current_document):
+        _, resource = get_resource(
+            self.workspace, self.document_uri, project=self.project
+        )
         refactoring = move.create_move(
-            project,
+            self.project,
             resource,
             current_document.offset_at_position(self.position),
         )
@@ -417,38 +429,43 @@ class CommandRefactorMove(Command):
             raise Exception("Move a definition from the module that defines it")
 
         _, destination = get_resource(
-            self.workspace, self.destination_uri, project=project
+            self.workspace, self.destination_uri, project=self.project
         )
-        # rope removes the definition from the source even if it never writes
-        # the destination, so the destination has to be a file it will change
-        if destination == resource or destination not in project.get_python_files():
+        # rope only changes the files of the project: anything else would
+        # lose the definition, or leave a second copy of it behind
+        python_files = self.project.get_python_files()
+        if resource not in python_files:
+            raise Exception("The source must be a module of the project")
+        if destination == resource or destination not in python_files:
             raise Exception("The destination must be another module of the project")
 
-        defined = project.get_pymodule(destination).get_attributes()
-        existing = defined.get(refactoring.old_name)
-        if existing is not None and not occurrences.same_pyname(
-            refactoring.old_pyname, existing
-        ):
-            raise Exception(
-                f"{destination.path} already has a {refactoring.old_name}"
-            )
+        move_checks.check_destination(
+            self.project,
+            resource,
+            destination,
+            current_document.source,
+            refactoring.old_name,
+        )
         return refactoring, destination
 
     @classmethod
     def get_code_actions(cls, workspace, document, position):
         """One action for each other module that is open in the editor"""
         actions = {}
+        project = None
         for uri, destination in list(workspace.documents.items()):
             path = getattr(destination, "path", None)  # notebooks have no path
             if uri == document.uri or path is None or not path.endswith(".py"):
                 continue
+            project = project or new_project(workspace)
             title = f"Move to {os.path.relpath(path, workspace.root_path)}"
-            actions[title] = cls(
+            actions[title] = action = cls(
                 workspace,
                 document_uri=document.uri,
                 position=position,
                 destination_uri=uri,
             )
+            action._project = project
         return actions
 
 

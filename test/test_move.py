@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -157,3 +159,160 @@ def test_move_to_a_file_rope_would_not_write_is_refused(config, workspace, desti
     workspace._endpoint.request.assert_not_called()
     message = str(workspace._endpoint.notify.call_args)
     assert "must be another module of the project" in message
+
+
+def write_edits(workspace):
+    changes = workspace._endpoint.request.call_args[0][1]["edit"]["changes"]
+    for uri, text in zip(changes, apply_edits(workspace).values()):
+        Path(uris.to_fs_path(uri)).write_text(text)
+
+
+def run_python(workspace, module):
+    return subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        cwd=workspace.root_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def move_helper(config, workspace, source, word="helper", to="target"):
+    line = next(i for i, text in enumerate(source.lines) if word in text)
+    run(
+        config,
+        workspace,
+        [
+            {
+                "document_uri": source.uri,
+                "position": {
+                    "line": line,
+                    "character": source.lines[line].index(word),
+                },
+                "destination_uri": uris.from_fs_path(
+                    str(Path(workspace.root_path) / f"{to}.py")
+                ),
+            }
+        ],
+    )
+
+
+def test_moved_program_behaves_the_same(config, workspace):
+    source = open_module(
+        workspace,
+        "source.py",
+        """\
+        import json
+
+
+        def helper():
+            return json.dumps([1])
+
+
+        def keep():
+            return helper()
+        """,
+    )
+    open_module(workspace, "target.py", "import os\n")
+    open_module(
+        workspace,
+        "user.py",
+        """\
+        from source import helper, keep
+
+        print(helper(), keep())
+        """,
+    )
+
+    move_helper(config, workspace, source)
+    write_edits(workspace)
+
+    assert run_python(workspace, "user") == "[1] [1]\n"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param(
+            {"source": "K = 2\ndef helper():\n    return K\n"}, id="uses-a-global"
+        ),
+        pytest.param(
+            {"source": "def helper():\n    pass\ndef helper():\n    pass\n"},
+            id="defined-twice",
+        ),
+        pytest.param(
+            {"source": "helper, b = 1, 2\n"},
+            id="variable",
+        ),
+        pytest.param(
+            {"source": "def helper():\n    global n\n    n = 1\n"},
+            id="global-statement",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    return json.dumps(1)\n",
+                "target": "json = None\n",
+            },
+            id="builtin-or-unknown-name-bound-in-destination",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "user": "def use():\n    from source import helper as h\n    h()\n",
+            },
+            id="local-import-not-updated",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "user": "from .source import helper\n",
+            },
+            id="relative-import-not-updated",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "user": "from source import helper\ndef use(target):\n    helper()\n",
+            },
+            id="importer-uses-the-module-name",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\ndef x():\n    pass\nhelper()\n",
+                "target": "import source\nsource.x()\n",
+            },
+            id="import-cycle",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "api": "from source import helper\n",
+                "user": "from api import helper\nhelper()\n",
+            },
+            id="re-export-removed",
+        ),
+    ],
+)
+def test_unsafe_moves_change_nothing(config, workspace, files):
+    documents = {
+        name: open_module(workspace, f"{name}.py", text)
+        for name, text in {"target": "", **files}.items()
+    }
+    source = documents["source"]
+
+    move_helper(config, workspace, source)
+
+    workspace._endpoint.request.assert_not_called()
+    assert "pylsp-rope:" in str(workspace._endpoint.notify.call_args)
+
+
+def test_move_is_offered_to_a_module_created_later(
+    config, workspace, code_action_context
+):
+    source = open_module(workspace, "source.py", "def helper():\n    pass\n")
+    move_actions(config, workspace, source, 0, "helper", code_action_context)
+    open_module(workspace, "late.py", "")
+
+    actions = move_actions(config, workspace, source, 0, "helper", code_action_context)
+
+    assert [action["title"] for action in actions] == ["Move to late.py"]
