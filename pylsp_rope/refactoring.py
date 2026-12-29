@@ -1,4 +1,5 @@
 import ast
+import os
 from typing import List, Optional
 
 from rope.contrib import generate
@@ -10,6 +11,8 @@ from rope.refactor import (
     localtofield,
     importutils,
     introduce_parameter,
+    move,
+    occurrences,
 )
 
 from pylsp_rope import typing, commands
@@ -19,6 +22,7 @@ from pylsp_rope.project import (
     get_resource,
     get_resources,
     apply_rope_changeset,
+    new_project,
     DEFAULT_WORKSPACE_EDIT_FORMAT,
 )
 from pylsp_rope.typing import DocumentUri, CodeActionKind
@@ -372,6 +376,80 @@ class CommandIntroduceParameter(Command):
             new_parameter="new_parameter",
         )
         return rope_changeset
+
+
+class CommandRefactorMove(Command):
+    """
+    Move the global function, class or variable under the cursor to another
+    module, and update the imports that refer to it
+    """
+
+    name = commands.COMMAND_REFACTOR_MOVE
+    kind: CodeActionKind = "refactor.move"
+
+    document_uri: DocumentUri
+    position: typing.Range
+    destination_uri: DocumentUri
+
+    def validate(self, info):
+        self._create_move(self.project, info.current_document, info.resource)
+
+    def get_changes(self):
+        # A new project, so that files created since the last request are seen
+        project = new_project(self.workspace)
+        current_document, resource = get_resource(
+            self.workspace, self.document_uri, project=project
+        )
+        refactoring, destination = self._create_move(
+            project, current_document, resource
+        )
+        return refactoring.get_changes(destination)
+
+    def _create_move(self, project, current_document, resource):
+        refactoring = move.create_move(
+            project,
+            resource,
+            current_document.offset_at_position(self.position),
+        )
+        if not isinstance(refactoring, move.MoveGlobal):
+            raise Exception("Only global definitions can be moved")
+        if refactoring.source != resource:
+            raise Exception("Move a definition from the module that defines it")
+
+        _, destination = get_resource(
+            self.workspace, self.destination_uri, project=project
+        )
+        # rope removes the definition from the source even if it never writes
+        # the destination, so the destination has to be a file it will change
+        if destination == resource or destination not in project.get_python_files():
+            raise Exception("The destination must be another module of the project")
+
+        defined = project.get_pymodule(destination).get_attributes()
+        existing = defined.get(refactoring.old_name)
+        if existing is not None and not occurrences.same_pyname(
+            refactoring.old_pyname, existing
+        ):
+            raise Exception(
+                f"{destination.path} already has a {refactoring.old_name}"
+            )
+        return refactoring, destination
+
+    @classmethod
+    def get_code_actions(cls, workspace, document, position):
+        """One action for each other module that is open in the editor"""
+        actions = {}
+        for uri, destination in list(workspace.documents.items()):
+            path = getattr(destination, "path", None)  # notebooks have no path
+            if uri == document.uri or path is None or not path.endswith(".py"):
+                continue
+            title = f"Move to {os.path.relpath(path, workspace.root_path)}"
+            actions[title] = cls(
+                workspace,
+                document_uri=document.uri,
+                position=position,
+                destination_uri=uri,
+            )
+        return actions
 
 
 class GenerateCode(Command):
