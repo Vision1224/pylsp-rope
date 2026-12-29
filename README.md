@@ -127,9 +127,11 @@ function or class in the module that defines it, move it to another module and
 update the imports that refer to it. There is one action for each other Python
 module that is open in the editor.
 
-The move is refused when the result would not behave the same, for example when
-the definition uses other names from its module, or when an import could not be
-updated.
+The move is refused when the program would likely not behave the same, for
+example when the definition uses other names from its module, or when an import
+could not be updated. These checks cannot see everything: names built from
+strings at run time are not updated, and a moved class can no longer be loaded
+from pickles made before the move.
 
 Clients that can ask for a destination can call the
 `pylsp_rope.refactor.move` command themselves, with `document_uri`, `position`

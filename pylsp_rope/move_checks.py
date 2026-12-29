@@ -14,6 +14,20 @@ from rope.base.change import ChangeContents
 SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
+# Names whose value depends on the module that the code is in
+MODULE_NAMES = {"__name__", "__file__", "__doc__", "__package__", "__spec__"}
+# Builtins that can look names up in the module by string
+DYNAMIC = {"globals", "eval", "exec"}
+# Decorators that do not register the definition anywhere
+PLAIN_DECORATORS = {
+    "contextlib.contextmanager",
+    "dataclasses.dataclass",
+    "functools.cache",
+    "functools.lru_cache",
+    "functools.total_ordering",
+}
+
+
 class UnsafeMove(Exception):
     pass
 
@@ -43,8 +57,23 @@ def check_definition(source_code, name):
         if isinstance(node, ast.ImportFrom) and node.level:
             raise UnsafeMove(f"{name} contains a relative import")
 
+    for decorator in definition.decorator_list:
+        if _decorator_name(decorator, bindings) not in PLAIN_DECORATORS:
+            raise UnsafeMove(f"{name} has a decorator that may register it")
+    if "__all__" in bindings and any(
+        isinstance(node, ast.Constant) and node.value == name
+        for statement in tree.body
+        if "__all__" in _used_names(statement)
+        for node in ast.walk(statement)
+    ):
+        raise UnsafeMove(f"{name} is listed in __all__")
+
     for used in _used_names(definition) - {name}:
+        if used in MODULE_NAMES or (used in DYNAMIC and not bindings[used]):
+            raise UnsafeMove(f"{name} uses {used}, which depends on its module")
         for binding in bindings.get(used, []):
+            if isinstance(binding, ast.ImportFrom) and binding.level:
+                raise UnsafeMove(f"{name} depends on {used}, a relative import")
             if not _is_absolute_import(binding):
                 raise UnsafeMove(f"{name} depends on {used} from the same module")
     return definition
@@ -63,7 +92,10 @@ def check_destination(project, source, destination, source_code, name):
 
     definition = check_definition(source_code, name)
     source_bindings = _bindings(ast.parse(source_code))
-    destination_bindings = _bindings(ast.parse(destination.read()))
+    try:
+        destination_bindings = _bindings(ast.parse(destination.read()))
+    except SyntaxError as error:
+        raise UnsafeMove(f"{destination.path} has a syntax error") from error
     if "*" in destination_bindings:
         raise UnsafeMove(f"{destination.path} uses a star import")
     if name in destination_bindings:
@@ -85,6 +117,12 @@ def check_changes(project, source, destination, name, changeset):
     old_module = libutils.modname(source)
     new_module = libutils.modname(destination)
     exported = _exports(project, old_module, name)
+    added = _imported_from(
+        new_contents.get(destination, ""), new_module, destination, old_module
+    ) - _imported_from(destination.read(), new_module, destination, old_module)
+    if added:
+        names = ", ".join(sorted(added))
+        raise UnsafeMove(f"{destination.path} would import {names} back")
     trees = {}
     for resource in project.get_python_files():
         content = new_contents.get(resource)
@@ -152,6 +190,27 @@ def _exports(project, old_module, name):
     return found
 
 
+def _imported_from(source_code, modname, resource, old_module):
+    return {
+        alias.name
+        for node in ast.walk(ast.parse(source_code))
+        if isinstance(node, ast.ImportFrom)
+        and _absolute(node, modname, resource) == old_module
+        for alias in node.names
+    }
+
+
+def _decorator_name(node, bindings):
+    """The full name of an imported decorator, such as functools.cache"""
+    if isinstance(node, ast.Call):
+        node = node.func
+    first, _, rest = ast.unparse(node).partition(".")
+    for binding in bindings[first]:
+        if isinstance(binding, (ast.Import, ast.ImportFrom)):
+            module, target = _describe(binding, first) or (None, None)
+            return ".".join(part for part in (module, target, rest) if part)
+
+
 def _bindings(tree):
     """Names bound at module level, mapped to the nodes that bind them"""
     bindings = {}
@@ -193,7 +252,22 @@ def _all_bindings(tree, name):
 
 
 def _used_names(definition):
-    return {node.id for node in ast.walk(definition) if isinstance(node, ast.Name)}
+    """Every name that is mentioned, also inside string annotations"""
+    names = set()
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        for field in ("annotation", "returns"):
+            annotation = getattr(node, field, None)
+            if annotation is None:
+                continue
+            for part in ast.walk(annotation):
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    try:
+                        names |= _used_names(ast.parse(part.value, mode="eval"))
+                    except SyntaxError:
+                        pass
+    return names
 
 
 def _is_absolute_import(node):
@@ -238,12 +312,24 @@ def _still_uses(tree, modname, resource, old_module, name):
             for alias in node.names:
                 if alias.name == old_module:
                     aliases.add(alias.asname or alias.name)
-    return any(
-        isinstance(node, ast.Attribute)
-        and node.attr == name
-        and ast.unparse(node.value) in aliases
-        for node in ast.walk(tree)
-    )
+    return any(_looks_up(node, aliases, old_module, name) for node in ast.walk(tree))
+
+
+def _looks_up(node, aliases, old_module, name):
+    """Whether `node` still looks the name up in the old module"""
+    if isinstance(node, ast.Attribute) and node.attr == name:
+        value = node.value
+        return ast.unparse(value) in aliases or (
+            isinstance(value, ast.Call) and _is_string(value.args[:1], old_module)
+        )
+    if isinstance(node, ast.Call) and len(node.args) >= 2:
+        return ast.unparse(node.args[0]) in aliases and _is_string(node.args[1:2], name)
+    # such as mock.patch("module.name")
+    return _is_string([node], f"{old_module}.{name}")
+
+
+def _is_string(nodes, value):
+    return any(isinstance(node, ast.Constant) and node.value == value for node in nodes)
 
 
 def _imports(trees, module):

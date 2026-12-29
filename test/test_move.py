@@ -178,7 +178,10 @@ def run_python(workspace, module):
 
 
 def move_helper(config, workspace, source, word="helper", to="target"):
-    line = next(i for i, text in enumerate(source.lines) if word in text)
+    defined = (f"def {word}", f"{word},")
+    line = next(
+        i for i, text in enumerate(source.lines) if any(d in text for d in defined)
+    )
     run(
         config,
         workspace,
@@ -291,6 +294,53 @@ def test_moved_program_behaves_the_same(config, workspace):
             },
             id="re-export-removed",
         ),
+        pytest.param(
+            {
+                "source": "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from decimal import Decimal\ndef helper(x: Decimal):\n    pass\n"
+            },
+            id="type-checking-import",
+        ),
+        pytest.param(
+            {"source": "__all__ = ['helper']\ndef helper():\n    pass\n"},
+            id="listed-in-all",
+        ),
+        pytest.param(
+            {"source": "def helper():\n    return __name__\n"},
+            id="module-name",
+        ),
+        pytest.param(
+            {"source": "class H:\n    pass\ndef helper(x: 'H'):\n    pass\n"},
+            id="string-annotation",
+        ),
+        pytest.param(
+            {"source": "X = 1\ndef helper():\n    return globals()['X']\n"},
+            id="globals",
+        ),
+        pytest.param(
+            {
+                "source": "from reg import add\n@add\ndef helper():\n    pass\n",
+                "reg": "def add(f):\n    return f\n",
+            },
+            id="registry-decorator",
+        ),
+        pytest.param(
+            {"source": "def helper():\n    pass\n", "user": "name = 'source.helper'\n"},
+            id="patched-by-string",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "user": "import source\ngetattr(source, 'helper')\n",
+            },
+            id="getattr",
+        ),
+        pytest.param(
+            {
+                "source": "def helper():\n    pass\n",
+                "user": "import importlib\nimportlib.import_module('source').helper\n",
+            },
+            id="import-module",
+        ),
     ],
 )
 def test_unsafe_moves_change_nothing(config, workspace, files):
@@ -316,3 +366,37 @@ def test_move_is_offered_to_a_module_created_later(
     actions = move_actions(config, workspace, source, 0, "helper", code_action_context)
 
     assert [action["title"] for action in actions] == ["Move to late.py"]
+
+
+def test_move_with_a_plain_decorator_and_annotations(config, workspace):
+    source = open_module(
+        workspace,
+        "source.py",
+        """\
+        from functools import lru_cache
+        from decimal import Decimal
+
+
+        @lru_cache(maxsize=None)
+        def helper(x: "Decimal") -> Decimal:
+            return x
+        """,
+    )
+    open_module(workspace, "target.py", "")
+    open_module(
+        workspace,
+        "user.py",
+        "from source import helper\nprint(helper(2))\n",
+    )
+
+    move_helper(config, workspace, source, word="helper")
+    write_edits(workspace)
+
+    assert run_python(workspace, "user") == "2\n"
+
+
+def test_move_not_offered_for_a_variable(config, workspace, code_action_context):
+    source = open_module(workspace, "source.py", "x = 1\n")
+    open_module(workspace, "target.py", "")
+
+    assert move_actions(config, workspace, source, 0, "x", code_action_context) == []
