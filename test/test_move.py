@@ -296,7 +296,14 @@ def test_moved_program_behaves_the_same(config, workspace):
         ),
         pytest.param(
             {
-                "source": "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from decimal import Decimal\ndef helper(x: Decimal):\n    pass\n"
+                "source": (
+                    "from __future__ import annotations\n"
+                    "from typing import TYPE_CHECKING\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from decimal import Decimal\n"
+                    "def helper(x: Decimal):\n"
+                    "    pass\n"
+                )
             },
             id="type-checking-import",
         ),
